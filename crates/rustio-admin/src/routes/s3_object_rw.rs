@@ -947,6 +947,7 @@ pub(crate) async fn s3_root_put_object(
                 part_number,
                 copy_source.to_string(),
                 copy_source_range,
+                &headers,
             )
             .await;
         }

@@ -2376,6 +2376,7 @@ pub(crate) async fn s3_upload_part_copy(
     part_number: u32,
     copy_source_raw: String,
     copy_source_range: Option<String>,
+    headers: &HeaderMap,
 ) -> Response {
     // 解析源对象。
     let (source_bucket, source_key, source_version_id) =
@@ -2439,13 +2440,31 @@ pub(crate) async fn s3_upload_part_copy(
         );
     }
 
-    // 读源字节(全量;加密源 SSE-C 这里不支持,返回错误而非误拷)。
+    let source_sse_customer_request = match validate_sse_customer_headers(
+        headers,
+        &source_key,
+        SseCustomerHeaderKind::CopySource,
+        true,
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(response) = ensure_sse_customer_access(
+        &source_key,
+        &source_meta.encryption,
+        source_sse_customer_request.as_ref(),
+        SseCustomerHeaderKind::CopySource,
+    ) {
+        return response;
+    }
+    let source_sse_customer_key = source_sse_customer_request.as_ref().map(|req| &req.key_bytes);
+    // 读取源字节后按可选范围截取，再写入目标 part。
     let source_bytes = match read_current_object_payload(
         &state,
         &source_bucket,
         &source_key,
         Some(&source_meta),
-        None,
+        source_sse_customer_key,
     )
     .await
     {

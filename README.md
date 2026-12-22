@@ -88,7 +88,7 @@ rustio-deploy expand --peer 2=http://<新机器IP>:9000
 | **分层混合一致性** | 数据→quorum / 元数据→redb 索引 / 控制面→raft(业界独有架构) |
 | **全开源 Admin** | IAM / OIDC / LDAP / KMS / 治理 / 控制台 全开源,无商业锁定 |
 | **安全加固** | 恒定时间比较 / 安全响应头 / 账户 lockout / 注入防护 |
-| **S3 全兼容** | 15+ 子资源全覆盖,MinIO 健康检查别名兼容 |
+| **S3 兼容接口** | 支持 15+ 子资源及 MinIO 健康检查别名，具体能力以接口实现与测试为准 |
 
 > 基准数字来源:[scripts/list-bench](./scripts/list-bench/)、[scripts/throughput-bench](./scripts/throughput-bench/)、EC criterion bench;同类产品对照为公开数字。
 
@@ -121,6 +121,15 @@ rustio-deploy expand --peer 2=http://<新机器IP>:9000
 curl http://127.0.0.1:9000/health/live
 curl http://127.0.0.1:9000/health/ready
 curl http://127.0.0.1:9000/health/cluster
+```
+
+## 后端冒烟验证
+
+以下命令会在本机回环地址启动临时实例，验证 SSE-C 分片复制、集群健康、对象锁读取和生命周期批处理筛选；测试结束后会停止实例并删除临时数据。
+
+```bash
+cargo build -p rustio --bin rustio
+python3 scripts/test-backend-smoke.py
 ```
 
 ## 生产部署建议

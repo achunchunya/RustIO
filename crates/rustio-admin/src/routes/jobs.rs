@@ -593,6 +593,8 @@ pub(crate) async fn execute_replication_requeue_batch(
         .filter(|meta| {
             !meta.delete_marker
                 && !meta.version_id.is_empty()
+                && scope.object_key.as_deref().map(|key| meta.key == key).unwrap_or(true)
+                && scope.version_id.as_deref().map(|version| meta.version_id == version).unwrap_or(true)
                 && scope
                     .object_prefix
                     .as_deref()
@@ -731,16 +733,6 @@ pub(crate) async fn create_batch_run(
             if !state.buckets.read().await.contains_key(bucket) {
                 return Err(AppError::not_found("存储桶不存在 / bucket not found"));
             }
-            if scope.object_key.is_some() {
-                return Err(AppError::bad_request(
-                    "复制批处理不支持 object_key 过滤 / replication batch run does not support object_key filter",
-                ));
-            }
-            if scope.version_id.is_some() {
-                return Err(AppError::bad_request(
-                    "复制批处理不支持 version_id 过滤 / replication batch run does not support version_id filter",
-                ));
-            }
             if scope.kms_key_id.is_some() {
                 return Err(AppError::bad_request(
                     "复制批处理不支持 kms_key_id 过滤 / replication batch run does not support kms_key_id filter",
@@ -760,16 +752,6 @@ pub(crate) async fn create_batch_run(
             if scope.target_site.is_some() {
                 return Err(AppError::bad_request(
                     "生命周期批处理不支持 target_site 过滤 / lifecycle batch run does not support target_site filter",
-                ));
-            }
-            if scope.object_key.is_some() {
-                return Err(AppError::bad_request(
-                    "生命周期批处理不支持 object_key 过滤 / lifecycle batch run does not support object_key filter",
-                ));
-            }
-            if scope.version_id.is_some() {
-                return Err(AppError::bad_request(
-                    "生命周期批处理不支持 version_id 过滤 / lifecycle batch run does not support version_id filter",
                 ));
             }
             if scope.kms_key_id.is_some() {

@@ -401,6 +401,11 @@ impl AppState {
                 if meta.delete_marker {
                     continue;
                 }
+                if scope.object_key.as_deref().map(|key| meta.key != key).unwrap_or(false)
+                    || scope.version_id.as_deref().map(|version| meta.version_id != version).unwrap_or(false)
+                {
+                    continue;
+                }
                 if scope
                     .object_prefix
                     .as_deref()
@@ -432,6 +437,11 @@ impl AppState {
 
         if !scope.current_only {
             for meta in archived_metas {
+                if scope.object_key.as_deref().map(|key| meta.key != key).unwrap_or(false)
+                    || scope.version_id.as_deref().map(|version| meta.version_id != version).unwrap_or(false)
+                {
+                    continue;
+                }
                 if scope
                     .object_prefix
                     .as_deref()
