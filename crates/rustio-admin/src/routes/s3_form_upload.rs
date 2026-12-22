@@ -95,7 +95,7 @@ impl ConditionField {
     fn value_from_fields(&self, fields: &FormFields, bucket: &str) -> String {
         match self {
             Self::Bucket => bucket.to_string(),
-            Self::Key => fields.key.clone(),
+            Self::Key => resolve_object_key(fields),
             Self::ContentType => fields.content_type.clone().unwrap_or_default(),
             Self::SuccessActionRedirect => fields.success_action_redirect.clone().unwrap_or_default(),
             Self::SuccessActionStatus => fields.success_action_status.clone().unwrap_or_default(),
@@ -279,6 +279,7 @@ fn parse_multipart_form_data(content_type: &str, body: &[u8]) -> Result<FormFiel
     let end_delim_bytes = end_delim.as_bytes();
 
     let parts = split_by_boundary(body, delim_bytes, end_delim_bytes);
+    let mut file_present = false;
 
     for part in parts.iter().filter(|p| !p.is_empty()) {
         let (headers_str, data) = split_part_headers_data(part);
@@ -290,6 +291,7 @@ fn parse_multipart_form_data(content_type: &str, body: &[u8]) -> Result<FormFiel
 
         match name.as_deref() {
             Some("file") => {
+                file_present = true;
                 fields.file_name = filename;
                 fields.file_data = data.to_vec();
             }
@@ -302,6 +304,15 @@ fn parse_multipart_form_data(content_type: &str, body: &[u8]) -> Result<FormFiel
             }
             None => continue,
         }
+    }
+
+    if !file_present {
+        return Err(s3_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "Missing file field",
+            "",
+        ));
     }
 
     // key 默认使用文件名
@@ -333,17 +344,16 @@ fn split_by_boundary<'a>(
 ) -> Vec<&'a [u8]> {
     let mut parts = Vec::new();
     let mut start = 0;
+    let mut found_first = false;
     let body_len = body.len();
 
     while start < body_len {
         // 查找下一个 boundary
-        if let Some(pos) = find_bytes(&body[start..], delim) {
-            let abs_pos = start + pos;
-            if start == 0 {
-                // 开头的数据（preamble）跳过
-            } else {
+        if let Some(abs_pos) = find_multipart_boundary(body, start, delim, end_delim) {
+            if found_first {
                 parts.push(&body[start..abs_pos]);
             }
+            found_first = true;
             // 跳过 boundary 行（含 \r\n 或 \n）
             let after_delim = abs_pos + delim.len();
             start = after_delim;
@@ -364,6 +374,21 @@ fn split_by_boundary<'a>(
     }
 
     parts
+}
+
+fn find_multipart_boundary(body: &[u8], from: usize, delim: &[u8], end_delim: &[u8]) -> Option<usize> {
+    let mut offset = from;
+    while let Some(relative) = find_bytes(&body[offset..], delim) {
+        let pos = offset + relative;
+        let line_start = pos == 0 || body[pos - 1] == b'\n';
+        let after = &body[pos + delim.len()..];
+        let line_end = after.starts_with(b"\r\n") || after.starts_with(b"\n");
+        if line_start && (body[pos..].starts_with(end_delim) || line_end) {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -649,6 +674,23 @@ fn verify_sigv4_policy_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_file_content_can_contain_boundary_text() {
+        let body = b"--test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhello--test-boundaryworld\r\n--test-boundary--\r\n";
+        let fields = parse_multipart_form_data("multipart/form-data; boundary=test-boundary", body).unwrap();
+        assert_eq!(fields.file_data, b"hello--test-boundaryworld");
+    }
+
+    #[test]
+    fn multipart_upload_requires_file_and_expands_filename_for_policy() {
+        let body = b"--test-boundary\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nreports/${filename}\r\n--test-boundary--\r\n";
+        assert!(parse_multipart_form_data("multipart/form-data; boundary=test-boundary", body).is_err());
+
+        let body = b"--test-boundary\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nreports/${filename}\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ncontent\r\n--test-boundary--\r\n";
+        let fields = parse_multipart_form_data("multipart/form-data; boundary=test-boundary", body).unwrap();
+        assert_eq!(ConditionField::Key.value_from_fields(&fields, "bucket"), "reports/a.txt");
+    }
 
     #[test]
     fn sigv4_post_policy_signature_matches_independent_vector() {
