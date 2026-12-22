@@ -153,3 +153,5 @@ curl http://127.0.0.1:9000/health/cluster
 ## 贡献说明
 
 提交 Issue / PR 前请自检：说明改动目的与验证方式、文档与代码同步、不含敏感信息、涉及部署链路时优先验证 `./scripts/start.sh` 或 `./scripts/start-source.sh`。
+
+发现安全漏洞时，请阅读 [安全漏洞报告说明](./SECURITY.md)，通过 `achunchun999@gmail.com` 私密联系维护者，不要在公开 Issue 中披露细节。

@@ -6,6 +6,7 @@ body:
     attributes:
       value: |
         感谢反馈问题。请尽量填写完整信息，便于我们快速复现和定位。
+        如果问题涉及安全漏洞，请先阅读 SECURITY.md，并通过 achunchun999@gmail.com 私密报告，不要在公开 Issue 中填写漏洞细节。
 
   - type: textarea
     id: summary
