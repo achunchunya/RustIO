@@ -441,7 +441,7 @@ pub(crate) async fn s3_root_bucket_post(
     {
         if content_type.starts_with("multipart/form-data") {
             let body_vec = body.to_vec();
-            return s3_form_upload(state, bucket, content_type, body_vec).await;
+            return s3_form_upload(state, bucket, content_type, &headers, body_vec).await;
         }
     }
 

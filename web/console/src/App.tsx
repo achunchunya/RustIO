@@ -200,14 +200,6 @@ export default function App() {
     }
 
     void syncCurrentSession();
-  }, [session?.token, syncCurrentSession]);
-
-  useEffect(() => {
-    if (!session?.token) {
-      return;
-    }
-
-    void syncCurrentSession();
   }, [location.pathname, session?.token, syncCurrentSession]);
 
   useEffect(() => {

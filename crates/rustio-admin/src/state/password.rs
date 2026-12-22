@@ -50,9 +50,9 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = 0u8;
     // 长度差异纳入 diff,不提前返回
     diff |= (a.len() != b.len()) as u8;
-    let min_len = a.len().min(b.len());
-    for i in 0..min_len {
-        diff |= a[i] ^ b[i];
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
     diff == 0
 }

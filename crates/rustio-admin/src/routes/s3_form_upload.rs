@@ -23,6 +23,9 @@ struct FormFields {
     content_type: Option<String>,
     policy_b64: Option<String>,
     algorithm: Option<String>,
+    credential: Option<String>,
+    amz_date: Option<String>,
+    security_token: Option<String>,
     signature: Option<String>,
     access_key: Option<String>,
     success_action_status: Option<String>,
@@ -97,9 +100,9 @@ impl ConditionField {
             Self::SuccessActionRedirect => fields.success_action_redirect.clone().unwrap_or_default(),
             Self::SuccessActionStatus => fields.success_action_status.clone().unwrap_or_default(),
             Self::XAmzAlgorithm => fields.algorithm.clone().unwrap_or_default(),
-            Self::XAmzCredential => String::new(), // 不使用
-            Self::XAmzDate => String::new(),       // 不使用
-            Self::XAmzSecurityToken => String::new(),
+            Self::XAmzCredential => fields.credential.clone().unwrap_or_default(),
+            Self::XAmzDate => fields.amz_date.clone().unwrap_or_default(),
+            Self::XAmzSecurityToken => fields.security_token.clone().unwrap_or_default(),
             Self::XAmzAcl => String::new(),
             Self::XAmzMeta(key) => fields.user_metadata.get(key).cloned().unwrap_or_default(),
             Self::CacheControl => String::new(),
@@ -117,6 +120,7 @@ pub(crate) async fn s3_form_upload(
     state: Arc<AppState>,
     bucket: String,
     content_type_header: &str,
+    headers: &HeaderMap,
     body: Vec<u8>,
 ) -> Response {
     // 1. 解析 multipart/form-data
@@ -153,24 +157,82 @@ pub(crate) async fn s3_form_upload(
     }
 
     // 5. Signature 校验
-    if fields.algorithm.is_none() && fields.signature.is_some() {
-        // SigV2 HMAC-SHA1
-        if let Err(response) = validate_sigv2_signature(&fields, &state) {
-            return response;
-        }
-    } else if fields.algorithm.is_some() {
-        // SigV4 (暂未实现)
-        return s3_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "NotImplemented",
-            "POST form upload with SigV4 is not yet supported; use SigV2 (no x-amz-algorithm header) or anonymous",
-            &bucket,
-        );
-    }
-    // 否则匿名 — 仅依赖 policy 校验，无签名
+    let (identity, auth_type) = match fields.algorithm.as_deref() {
+        Some("AWS4-HMAC-SHA256") => match validate_sigv4_signature(&fields, &state) {
+            Ok(identity) => (identity, S3AuthType::AwsSigV4Form),
+            Err(response) => return response,
+        },
+        Some(_) => return s3_error(StatusCode::FORBIDDEN, "InvalidRequest", "Unsupported POST algorithm", &bucket),
+        None => match validate_sigv2_signature(&fields, &state) {
+            Ok(identity) => (identity, S3AuthType::AwsSigV2Form),
+            Err(response) => return response,
+        },
+    };
 
     // 6. Key 映射
     let key = resolve_object_key(&fields);
+    if is_reserved_internal_key(&key) {
+        return s3_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidObjectName",
+            "Object key uses reserved internal namespace",
+            &key,
+        );
+    }
+    let encoded_key = key
+        .split('/')
+        .map(aws_encode_query_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    let resource_uri = match format!("/{bucket}/{encoded_key}").parse::<Uri>() {
+        Ok(uri) => uri,
+        Err(_) => {
+            return s3_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "Invalid object key",
+                &bucket,
+            );
+        }
+    };
+    if let Err(response) = ensure_s3_policy_allowed(
+        &state,
+        &S3PolicyRequest {
+            method: &Method::PUT,
+            uri: &resource_uri,
+            headers,
+            identity: Some(&identity),
+            auth_type,
+        },
+    ) {
+        return response;
+    }
+    let current_meta = match read_current_object_meta(&state, &bucket, &key).await {
+        Ok(meta) => meta,
+        Err(response) => return response,
+    };
+    if let Some(current_meta) = current_meta {
+        if current_meta.legal_hold {
+            return s3_error(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Object is under legal hold",
+                &key,
+            );
+        }
+        if current_meta
+            .retention_until
+            .map(|until| until > Utc::now())
+            .unwrap_or(false)
+        {
+            return s3_error(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Object retention period has not expired",
+                &key,
+            );
+        }
+    }
 
     // 7. 写入对象
     let meta = match write_form_upload_object(&state, &bucket, &key, &fields).await {
@@ -201,6 +263,9 @@ fn parse_multipart_form_data(content_type: &str, body: &[u8]) -> Result<FormFiel
         content_type: None,
         policy_b64: None,
         algorithm: None,
+        credential: None,
+        amz_date: None,
+        security_token: None,
         signature: None,
         access_key: None,
         success_action_status: None,
@@ -370,6 +435,9 @@ fn assign_form_field(fields: &mut FormFields, name: &str, value: &str) {
         "Content-Type" => fields.content_type = Some(value.to_string()),
         "policy" => fields.policy_b64 = Some(value.to_string()),
         "x-amz-algorithm" => fields.algorithm = Some(value.to_string()),
+        "x-amz-credential" => fields.credential = Some(value.to_string()),
+        "x-amz-date" => fields.amz_date = Some(value.to_string()),
+        "x-amz-security-token" => fields.security_token = Some(value.to_string()),
         "x-amz-signature" | "signature" => fields.signature = Some(value.to_string()),
         "AWSAccessKeyId" => fields.access_key = Some(value.to_string()),
         "success_action_status" => fields.success_action_status = Some(value.to_string()),
@@ -565,10 +633,116 @@ fn check_policy_conditions(
 
 // ── Signature 校验 ────────────────────────────────────────
 
+fn verify_sigv4_policy_signature(
+    secret: &str,
+    date: &str,
+    region: &str,
+    policy_b64: &str,
+    signature: &str,
+) -> bool {
+    let signing_key = build_aws_v4_signing_key(secret, date, region, "s3");
+    let expected = hmac_sha256(&signing_key, policy_b64);
+    let provided = hex::decode(signature).unwrap_or_default();
+    crate::state::password::constant_time_eq(&expected, &provided)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigv4_post_policy_signature_matches_independent_vector() {
+        let policy = "eyJ0ZXN0Ijp0cnVlfQ==";
+        let signature = "bda9d75bd2e9a79f59659f61dcde0457e0d99c2b11ce292485d0585d28ec0bb9";
+        assert!(verify_sigv4_policy_signature("testsecret", "20261222", "us-east-1", policy, signature));
+        assert!(!verify_sigv4_policy_signature("testsecret", "20261222", "us-east-1", policy, &format!("0{}", &signature[1..])));
+        assert!(!verify_sigv4_policy_signature("testsecret", "20261222", "us-west-2", policy, signature));
+    }
+
+    #[test]
+    fn sigv4_form_fields_participate_in_policy_conditions() {
+        let mut fields = FormFields {
+            key: "report.txt".to_string(),
+            file_name: Some("report.txt".to_string()),
+            file_data: b"content".to_vec(),
+            content_type: None,
+            policy_b64: None,
+            algorithm: None,
+            credential: None,
+            amz_date: None,
+            security_token: None,
+            signature: None,
+            access_key: None,
+            success_action_status: None,
+            success_action_redirect: None,
+            user_metadata: HashMap::new(),
+        };
+        assign_form_field(&mut fields, "x-amz-algorithm", "AWS4-HMAC-SHA256");
+        assign_form_field(&mut fields, "x-amz-credential", "key/20261222/us-east-1/s3/aws4_request");
+        assign_form_field(&mut fields, "x-amz-date", "20261222T120000Z");
+        assign_form_field(&mut fields, "x-amz-security-token", "session");
+        let policy = FormPolicy {
+            expiration: Utc::now() + chrono::Duration::minutes(1),
+            conditions: [
+                ("x-amz-algorithm", "AWS4-HMAC-SHA256"),
+                ("x-amz-credential", "key/20261222/us-east-1/s3/aws4_request"),
+                ("x-amz-date", "20261222T120000Z"),
+                ("x-amz-security-token", "session"),
+            ]
+            .into_iter()
+            .map(|(field, value)| PolicyCondition::ExactMatch { field: field.to_string(), value: value.to_string() })
+            .collect(),
+        };
+        assert!(check_policy_conditions(&policy, &fields, "bucket").is_ok());
+        fields.security_token = Some("other".to_string());
+        assert!(check_policy_conditions(&policy, &fields, "bucket").is_err());
+    }
+}
+
+fn validate_sigv4_signature(
+    fields: &FormFields,
+    state: &AppState,
+) -> Result<S3CredentialIdentity, Response> {
+    let credential = fields.credential.as_deref().unwrap_or("");
+    let date = fields.amz_date.as_deref().unwrap_or("");
+    let signature = fields.signature.as_deref().unwrap_or("");
+    let policy_b64 = fields.policy_b64.as_deref().unwrap_or("");
+    let scope = credential.split('/').collect::<Vec<_>>();
+    if scope.len() != 5
+        || scope[0].is_empty()
+        || scope[1].len() != 8
+        || !scope[1].bytes().all(|byte| byte.is_ascii_digit())
+        || scope[2].is_empty()
+        || scope[3] != "s3"
+        || scope[4] != "aws4_request"
+        || !date.starts_with(scope[1])
+        || chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").is_err()
+    {
+        return Err(s3_error(StatusCode::FORBIDDEN, "AuthorizationHeaderMalformed", "Invalid POST credential scope or date", ""));
+    }
+    let identity = resolve_s3_identity_or_error(
+        state,
+        scope[0],
+        "",
+        "InvalidAccessKeyId",
+        "The AWS Access Key Id you provided does not exist in our records",
+    )?;
+    if !verify_sigv4_policy_signature(&identity.secret_key, scope[1], scope[2], policy_b64, signature) {
+        return Err(s3_error(StatusCode::FORBIDDEN, "SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided", ""));
+    }
+    if let Some(expected) = identity.session_token.as_deref() {
+        let provided = fields.security_token.as_deref().unwrap_or("");
+        if !crate::state::password::constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+            return Err(s3_error(StatusCode::FORBIDDEN, "InvalidToken", "The security token included in the request is invalid", ""));
+        }
+    }
+    Ok(identity)
+}
+
 fn validate_sigv2_signature(
     fields: &FormFields,
     state: &AppState,
-) -> Result<(), Response> {
+) -> Result<S3CredentialIdentity, Response> {
     let access_key = fields.access_key.as_deref().unwrap_or("");
     let signature = fields.signature.as_deref().unwrap_or("");
     let policy_b64 = fields.policy_b64.as_deref().unwrap_or("");
@@ -615,9 +789,12 @@ fn validate_sigv2_signature(
             )
         })?;
     mac.update(policy_b64.as_bytes());
-    let computed = hex::encode(mac.finalize().into_bytes());
-
-    if !computed.eq_ignore_ascii_case(signature) {
+    let provided = BASE64
+        .decode(signature)
+        .ok()
+        .or_else(|| hex::decode(signature).ok())
+        .unwrap_or_default();
+    if mac.verify_slice(&provided).is_err() {
         return Err(s3_error(
             StatusCode::FORBIDDEN,
             "SignatureDoesNotMatch",
@@ -626,7 +803,13 @@ fn validate_sigv2_signature(
         ));
     }
 
-    Ok(())
+    resolve_s3_identity_or_error(
+        state,
+        access_key,
+        "",
+        "InvalidAccessKeyId",
+        "The AWS Access Key Id you provided does not exist in our records",
+    )
 }
 
 // ── Key 映射 ──────────────────────────────────────────────

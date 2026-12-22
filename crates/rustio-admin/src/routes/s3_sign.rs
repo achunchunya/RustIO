@@ -122,6 +122,8 @@ pub(crate) enum S3AuthType {
     Basic,
     AwsSigV4Header,
     AwsSigV4Query,
+    AwsSigV2Form,
+    AwsSigV4Form,
 }
 
 #[derive(Debug, Clone)]
@@ -737,6 +739,8 @@ pub(crate) fn request_auth_type_label(auth_type: S3AuthType) -> &'static str {
         S3AuthType::Basic => "REST-BASIC",
         S3AuthType::AwsSigV4Header => "REST-HEADER",
         S3AuthType::AwsSigV4Query => "REST-QUERY-STRING",
+        S3AuthType::AwsSigV2Form => "POST",
+        S3AuthType::AwsSigV4Form => "POST",
     }
 }
 
@@ -744,7 +748,8 @@ pub(crate) fn request_signature_version_label(auth_type: S3AuthType) -> &'static
     match auth_type {
         S3AuthType::Anonymous => "ANONYMOUS",
         S3AuthType::Basic => "AWS",
-        S3AuthType::AwsSigV4Header | S3AuthType::AwsSigV4Query => "AWS4-HMAC-SHA256",
+        S3AuthType::AwsSigV4Header | S3AuthType::AwsSigV4Query | S3AuthType::AwsSigV4Form => "AWS4-HMAC-SHA256",
+        S3AuthType::AwsSigV2Form => "AWS",
     }
 }
 
@@ -1407,7 +1412,11 @@ pub(crate) fn ensure_session_token(
     };
     let token = request_security_token(headers, uri.query());
     match token {
-        Some(token) if token == *expected => Ok(()),
+        Some(token)
+            if crate::state::password::constant_time_eq(token.as_bytes(), expected.as_bytes()) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(s3_error(
             StatusCode::FORBIDDEN,
             "InvalidToken",
@@ -1446,8 +1455,6 @@ pub(crate) fn ensure_s3_auth(
             "InvalidAccessKeyId",
             "The Access Key Id you provided does not exist in our records.",
         )?;
-        ensure_session_token(&identity, headers, uri)?;
-
         if sig.service != "s3" {
             return Err(s3_error(
                 StatusCode::FORBIDDEN,
@@ -1533,7 +1540,10 @@ pub(crate) fn ensure_s3_auth(
         let signing_key =
             build_aws_v4_signing_key(&identity.secret_key, &sig.date, &sig.region, &sig.service);
         let expected = hmac_sha256_hex(&signing_key, &string_to_sign);
-        if !expected.eq_ignore_ascii_case(&sig.signature) {
+        if !crate::state::password::constant_time_eq(
+            expected.as_bytes(),
+            sig.signature.to_ascii_lowercase().as_bytes(),
+        ) {
             return Err(s3_error(
                 StatusCode::FORBIDDEN,
                 "SignatureDoesNotMatch",
@@ -1541,6 +1551,7 @@ pub(crate) fn ensure_s3_auth(
                 uri.path(),
             ));
         }
+        ensure_session_token(&identity, headers, uri)?;
         ensure_s3_policy_allowed(
             state,
             &S3PolicyRequest {
@@ -1654,8 +1665,6 @@ pub(crate) fn ensure_s3_auth(
         "InvalidAccessKeyId",
         "The Access Key Id you provided does not exist in our records.",
     )?;
-    ensure_session_token(&identity, headers, uri)?;
-
     if sig.service != "s3" {
         return Err(s3_error(
             StatusCode::FORBIDDEN,
@@ -1754,7 +1763,10 @@ pub(crate) fn ensure_s3_auth(
     let signing_key =
         build_aws_v4_signing_key(&identity.secret_key, &sig.date, &sig.region, &sig.service);
     let expected = hmac_sha256_hex(&signing_key, &string_to_sign);
-    if !expected.eq_ignore_ascii_case(&sig.signature) {
+    if !crate::state::password::constant_time_eq(
+        expected.as_bytes(),
+        sig.signature.to_ascii_lowercase().as_bytes(),
+    ) {
         return Err(s3_error(
             StatusCode::FORBIDDEN,
             "SignatureDoesNotMatch",
@@ -1762,6 +1774,7 @@ pub(crate) fn ensure_s3_auth(
             uri.path(),
         ));
     }
+    ensure_session_token(&identity, headers, uri)?;
 
     ensure_s3_policy_allowed(
         state,

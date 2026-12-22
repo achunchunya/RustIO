@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { toBilingualPrompt } from '../utils/bilingual';
 import { ApiClient } from '../api/client';
 import { bucketService } from '../api/services';
@@ -71,6 +71,7 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [isDragging, setIsDragging] = useState(false);
   const [preview, setPreview] = useState<PreviewState | null>(null);
+  const objectsRequestId = useRef(0);
 
   function closePreview() {
     setPreview((current) => {
@@ -149,22 +150,23 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
   async function reloadBuckets() {
     const rows = await bucketService.buckets(client);
     setBuckets(rows);
-    if (!bucket && rows[0]) {
-      setBucket(rows[0].name);
-    }
+    setBucket((current) => rows.some((item) => item.name === current) ? current : rows[0]?.name ?? '');
+    return rows;
   }
 
   async function reloadObjects(nextBucket = bucket) {
+    const requestId = ++objectsRequestId.current;
     if (!nextBucket) {
       setObjects([]);
+      setLoading(false);
       return;
     }
     setLoading(true);
     try {
       const rows = await bucketService.objects(client, nextBucket, '');
-      setObjects(rows);
+      if (requestId === objectsRequestId.current) setObjects(rows);
     } finally {
-      setLoading(false);
+      if (requestId === objectsRequestId.current) setLoading(false);
     }
   }
 
@@ -207,6 +209,7 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
   }
 
   async function handleUploadFiles(files: File[]) {
+    if (!canWrite || uploading) return;
     if (!bucket) {
       toast.error('请先选择桶');
       return;
@@ -282,6 +285,7 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
   function handleDrop(event: React.DragEvent) {
     event.preventDefault();
     setIsDragging(false);
+    if (!canWrite) return;
     const files = Array.from(event.dataTransfer.files);
     handleUploadFiles(files);
   }
@@ -294,22 +298,34 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
   }
 
   useEffect(() => {
-    reloadBuckets()
-      .then(() => reloadObjects())
-      .catch((requestError) => {
-        toast.error(requestError instanceof Error ? requestError.message : '加载对象浏览器失败');
-      });
+    reloadBuckets().catch((requestError) => {
+      toast.error(requestError instanceof Error ? requestError.message : '加载桶失败');
+    });
     const interval = window.setInterval(() => {
-      reloadBuckets()
-        .then(() => reloadObjects())
-        .catch((requestError) => {
-          toast.error(requestError instanceof Error ? requestError.message : '自动刷新对象浏览器失败');
-        });
+      reloadBuckets().catch((requestError) => {
+        toast.error(requestError instanceof Error ? requestError.message : '自动刷新桶失败');
+      });
     }, 15000);
     return () => window.clearInterval(interval);
   }, [client]);
 
   useEffect(() => {
+    reloadObjects(bucket).catch((requestError) => {
+      toast.error(requestError instanceof Error ? requestError.message : '加载对象失败');
+    });
+    const interval = window.setInterval(() => {
+      reloadObjects(bucket).catch((requestError) => {
+        toast.error(requestError instanceof Error ? requestError.message : '自动刷新对象失败');
+      });
+    }, 15000);
+    return () => {
+      window.clearInterval(interval);
+      objectsRequestId.current++;
+    };
+  }, [client, bucket]);
+
+  useEffect(() => {
+    setObjects([]);
     setSelectedObjectKey('');
     setVersions([]);
     setVersionsError('');
@@ -364,8 +380,10 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
               variant="secondary"
               onClick={async () => {
                 try {
-                  await reloadBuckets();
-                  await reloadObjects();
+                  const rows = await reloadBuckets();
+                  if (rows.some((item) => item.name === bucket)) {
+                    await reloadObjects(bucket);
+                  }
                 } catch (requestError) {
                   toast.error(requestError instanceof Error ? requestError.message : '刷新失败');
                 }
@@ -376,31 +394,33 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
           </div>
         </form>
 
-        <div
-          className={`mt-4 rounded-xl border-2 ${isDragging ? 'border-primary bg-primary/5' : 'border-dashed border-outline/60'} bg-surface-container-high p-6 transition-colors`}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-        >
-          <p className="text-center text-sm text-muted">拖拽文件到此处上传，或使用下方按钮</p>
-          <div className="mt-3 flex justify-center">
-            <label className="cursor-pointer">
-              <input
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(event) => {
-                  const files = Array.from(event.target.files || []);
-                  handleUploadFiles(files);
-                  event.target.value = '';
-                }}
-              />
-              <span className="inline-block rounded-md bg-primary px-4 py-2 text-sm font-medium text-on-primary hover:opacity-90">
-                {uploading ? '上传中...' : '选择文件上传'}
-              </span>
-            </label>
+        {canWrite ? (
+          <div
+            className={`mt-4 rounded-xl border-2 ${isDragging ? 'border-primary bg-primary/5' : 'border-dashed border-outline/60'} bg-surface-container-high p-6 transition-colors`}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+          >
+            <p className="text-center text-sm text-muted">拖拽文件到此处上传，或使用下方按钮</p>
+            <div className="mt-3 flex justify-center">
+              <label className="cursor-pointer">
+                <input
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => {
+                    const files = Array.from(event.target.files || []);
+                    handleUploadFiles(files);
+                    event.target.value = '';
+                  }}
+                />
+                <span className="inline-block rounded-md bg-primary px-4 py-2 text-sm font-medium text-on-primary hover:opacity-90">
+                  {uploading ? '上传中...' : '选择文件上传'}
+                </span>
+              </label>
+            </div>
           </div>
-        </div>
+        ) : null}
       </article>
 
       <article className="rounded-2xl border border-outline/60 bg-surface-container/70 p-4">
