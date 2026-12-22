@@ -2377,6 +2377,7 @@ pub(crate) async fn s3_upload_part_copy(
     copy_source_raw: String,
     copy_source_range: Option<String>,
     headers: &HeaderMap,
+    auth: &S3AuthOutcome,
 ) -> Response {
     // 解析源对象。
     let (source_bucket, source_key, source_version_id) =
@@ -2384,6 +2385,11 @@ pub(crate) async fn s3_upload_part_copy(
             Ok(value) => value,
             Err(message) => return s3_error(StatusCode::BAD_REQUEST, "InvalidArgument", &message, &key),
         };
+    if let Err(response) = ensure_copy_source_read_allowed(
+        &state, auth, headers, &source_bucket, &source_key, source_version_id.as_deref(),
+    ) {
+        return response;
+    }
     if is_reserved_internal_key(&source_key) {
         return s3_error(
             StatusCode::BAD_REQUEST,
@@ -2397,7 +2403,7 @@ pub(crate) async fn s3_upload_part_copy(
             Ok(meta) => meta,
             Err(response) => return response,
         };
-    let source_meta = if let Some(version_id) = source_version_id {
+    let (source_meta, source_is_current) = if let Some(version_id) = source_version_id {
         match resolve_object_version_meta(
             &state,
             &source_bucket,
@@ -2407,7 +2413,7 @@ pub(crate) async fn s3_upload_part_copy(
         )
         .await
         {
-            Ok(Some((meta, _))) => meta,
+            Ok(Some(value)) => value,
             Ok(None) => {
                 return s3_error(
                     StatusCode::NOT_FOUND,
@@ -2420,7 +2426,7 @@ pub(crate) async fn s3_upload_part_copy(
         }
     } else {
         match source_current_meta {
-            Some(meta) => meta,
+            Some(meta) => (meta, true),
             None => {
                 return s3_error(
                     StatusCode::NOT_FOUND,
@@ -2459,15 +2465,12 @@ pub(crate) async fn s3_upload_part_copy(
     }
     let source_sse_customer_key = source_sse_customer_request.as_ref().map(|req| &req.key_bytes);
     // 读取源字节后按可选范围截取，再写入目标 part。
-    let source_bytes = match read_current_object_payload(
-        &state,
-        &source_bucket,
-        &source_key,
-        Some(&source_meta),
-        source_sse_customer_key,
-    )
-    .await
-    {
+    let source_payload = if source_is_current {
+        read_current_object_payload(&state, &source_bucket, &source_key, Some(&source_meta), source_sse_customer_key).await
+    } else {
+        read_archived_object_payload_by_meta(&state, &source_meta).await
+    };
+    let source_bytes = match source_payload {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             return s3_error(

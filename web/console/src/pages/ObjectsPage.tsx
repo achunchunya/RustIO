@@ -325,6 +325,10 @@ export function ObjectsPage({ client, canWrite = true }: ObjectsPageProps) {
   }, [client, bucket]);
 
   useEffect(() => {
+    setSelectedKeys(new Set());
+  }, [currentPath]);
+
+  useEffect(() => {
     setObjects([]);
     setSelectedObjectKey('');
     setVersions([]);

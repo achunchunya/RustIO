@@ -21,6 +21,8 @@ pub(crate) struct StreamingSigV4Context {
 /// S3 鉴权结果（向后兼容：非流式请求 streaming_context 为 None，现有调用方 `if let Err` 无需改）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct S3AuthOutcome {
+    pub(crate) identity: Option<S3CredentialIdentity>,
+    pub(crate) auth_type: Option<S3AuthType>,
     /// 仅当 payload 用 STREAMING-AWS4-HMAC-SHA256-PAYLOAD 时填充，供 aws-chunked 解码器链式验签
     pub(crate) streaming_context: Option<StreamingSigV4Context>,
     /// body 是 aws-chunked 编码且声明带 trailer（STREAMING-*-TRAILER），
@@ -1402,6 +1404,32 @@ pub(crate) fn ensure_s3_policy_allowed(
     ))
 }
 
+pub(crate) fn ensure_copy_source_read_allowed(
+    state: &AppState,
+    auth: &S3AuthOutcome,
+    headers: &HeaderMap,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+) -> Result<(), Response> {
+    let encoded_key = key.split('/').map(aws_encode_query_component).collect::<Vec<_>>().join("/");
+    let mut path = format!("/{bucket}/{encoded_key}");
+    if let Some(version_id) = version_id {
+        path.push_str("?versionId=");
+        path.push_str(&aws_encode_query_component(version_id));
+    }
+    let source_uri = path.parse::<Uri>().map_err(|_| s3_error(
+        StatusCode::BAD_REQUEST, "InvalidArgument", "Invalid copy source", key,
+    ))?;
+    ensure_s3_policy_allowed(state, &S3PolicyRequest {
+        method: &Method::GET,
+        uri: &source_uri,
+        headers,
+        identity: auth.identity.as_ref(),
+        auth_type: auth.auth_type.unwrap_or(S3AuthType::Anonymous),
+    })
+}
+
 pub(crate) fn ensure_session_token(
     identity: &S3CredentialIdentity,
     headers: &HeaderMap,
@@ -1565,6 +1593,8 @@ pub(crate) fn ensure_s3_auth(
         // 流式分叉（body=None）：presigned 声明的 payload_hash 是 64 位 hex 时回传供流式校验
         let expected_payload_sha256 = expected_payload_sha256_for_streaming(body, &payload_hash);
         return Ok(S3AuthOutcome {
+            identity: Some(identity),
+            auth_type: Some(S3AuthType::AwsSigV4Query),
             streaming_context: None,
             chunked_trailer: false,
             unsigned_chunked: false,
@@ -1628,7 +1658,11 @@ pub(crate) fn ensure_s3_auth(
                     auth_type: S3AuthType::Basic,
                 },
             )?;
-            return Ok(S3AuthOutcome::default());
+            return Ok(S3AuthOutcome {
+                identity: Some(identity),
+                auth_type: Some(S3AuthType::Basic),
+                ..Default::default()
+            });
         }
         return Err(s3_error(
             StatusCode::FORBIDDEN,
@@ -1803,6 +1837,8 @@ pub(crate) fn ensure_s3_auth(
     let expected_payload_sha256 = expected_payload_sha256_for_streaming(body, &payload_hash);
 
     Ok(S3AuthOutcome {
+        identity: Some(identity),
+        auth_type: Some(S3AuthType::AwsSigV4Header),
         streaming_context,
         chunked_trailer: payload_hash.ends_with("-TRAILER"),
         unsigned_chunked: payload_hash == "STREAMING-UNSIGNED-PAYLOAD-TRAILER",

@@ -948,6 +948,7 @@ pub(crate) async fn s3_root_put_object(
                 copy_source.to_string(),
                 copy_source_range,
                 &headers,
+                &auth_outcome,
             )
             .await;
         }
@@ -976,7 +977,7 @@ pub(crate) async fn s3_root_put_object(
         && !headers.contains_key("x-amz-copy-source");
 
     let mut streaming_body: Option<axum::body::Body> = None;
-    let mut streaming_auth = S3AuthOutcome::default();
+    let mut streaming_auth: S3AuthOutcome;
     let body_bytes = if is_object_data_put {
         // 流式分叉：先验签名（body=None，签名 HMAC 不依赖 body），body 留待流式消费
         match ensure_s3_auth(&headers, &method, &uri, None, &state) {
@@ -999,9 +1000,9 @@ pub(crate) async fn s3_root_put_object(
             }
         };
         // 非流式验签（需完整 body）
-        if let Err(response) = ensure_s3_auth(&headers, &method, &uri, Some(bytes.as_ref()), &state)
-        {
-            return response;
+        match ensure_s3_auth(&headers, &method, &uri, Some(bytes.as_ref()), &state) {
+            Ok(outcome) => streaming_auth = outcome,
+            Err(response) => return response,
         }
         bytes
     };
@@ -1208,6 +1209,17 @@ pub(crate) async fn s3_root_put_object(
                     return s3_error(StatusCode::BAD_REQUEST, "InvalidArgument", &message, &key);
                 }
             };
+
+        if let Err(response) = ensure_copy_source_read_allowed(
+            &state,
+            &streaming_auth,
+            &headers,
+            &source_bucket,
+            &source_key,
+            source_version_id.as_deref(),
+        ) {
+            return response;
+        }
 
         if is_reserved_internal_key(&source_key) {
             return s3_error(
