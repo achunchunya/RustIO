@@ -123,15 +123,6 @@ curl http://127.0.0.1:9000/health/ready
 curl http://127.0.0.1:9000/health/cluster
 ```
 
-## 后端冒烟验证
-
-以下命令会在本机回环地址启动临时实例，验证 SSE-C 分片复制、集群健康、对象锁读取和生命周期批处理筛选；测试结束后会停止实例并删除临时数据。
-
-```bash
-cargo build -p rustio --bin rustio
-python3 scripts/test-backend-smoke.py
-```
-
 ## 生产部署建议
 
 - 放通对外访问端口(默认 `9000`)，修改默认控制台账号与 S3 Root 账号
