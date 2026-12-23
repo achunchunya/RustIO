@@ -368,7 +368,7 @@ pub(crate) async fn s3_root_get_object(
                 &key,
             );
         };
-        match read_archived_object_payload_by_meta(&state, meta).await {
+        match read_archived_object_payload_with_key(&state, meta, customer_key).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 return s3_error(
@@ -2468,7 +2468,7 @@ pub(crate) async fn s3_upload_part_copy(
     let source_payload = if source_is_current {
         read_current_object_payload(&state, &source_bucket, &source_key, Some(&source_meta), source_sse_customer_key).await
     } else {
-        read_archived_object_payload_by_meta(&state, &source_meta).await
+        read_archived_object_payload_with_key(&state, &source_meta, source_sse_customer_key).await
     };
     let source_bytes = match source_payload {
         Ok(Some(bytes)) => bytes,

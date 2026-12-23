@@ -1453,6 +1453,9 @@ pub struct S3ObjectMeta {
     pub user_metadata: HashMap<String, String>,
     #[serde(default)]
     pub encryption: S3ObjectEncryptionMeta,
+    /// 归档内容保留了加密后的存储字节；旧版归档缺少此字段时仍按明文读取。
+    #[serde(default)]
+    pub archived_payload_encrypted: bool,
     #[serde(default)]
     pub checksum: Option<S3ObjectChecksum>,
 }

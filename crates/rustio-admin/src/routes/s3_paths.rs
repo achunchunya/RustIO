@@ -917,11 +917,25 @@ pub(crate) async fn read_current_object_payload(
     if let Some(meta) = meta {
         if object_restore_is_active(meta) {
             if let Some(bytes) = read_current_hot_object_payload(state, bucket, key).await? {
-                return Ok(Some(bytes));
+                return if meta.archived_payload_encrypted {
+                    Ok(Some(
+                        decrypt_payload_from_storage(state, key, bytes, Some(meta), customer_key)
+                            .await?,
+                    ))
+                } else {
+                    Ok(Some(bytes))
+                };
             }
         }
         if let Some(bytes) = read_remote_tier_payload_for_meta(state, meta).await? {
-            return Ok(Some(bytes));
+            return if meta.archived_payload_encrypted {
+                Ok(Some(
+                    decrypt_payload_from_storage(state, key, bytes, Some(meta), customer_key)
+                        .await?,
+                ))
+            } else {
+                Ok(Some(bytes))
+            };
         }
     }
     match read_ec_object(state, bucket, key, meta, customer_key).await? {

@@ -419,6 +419,15 @@ pub(crate) async fn write_ec_object(
     customer_key: Option<&[u8; 32]>,
 ) -> Result<(), Response> {
     let payload = encrypt_payload_for_storage(state, key, payload, meta, customer_key).await?;
+    write_ec_object_stored(state, bucket, key, &payload).await
+}
+
+pub(crate) async fn write_ec_object_stored(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    payload: &[u8],
+) -> Result<(), Response> {
     let ((data_shards, parity_shards), group_id) = ec_layout_for_grouped(state, key).await;
     let total_shards = data_shards + parity_shards;
     // 单机模式分片全部落本地盘,需本地盘数 ≥ total;集群模式由 resolve_shard_placements 校验全局磁盘池。
@@ -947,6 +956,18 @@ pub(crate) async fn read_ec_object(
     meta: Option<&S3ObjectMeta>,
     customer_key: Option<&[u8; 32]>,
 ) -> Result<Option<Vec<u8>>, Response> {
+    let Some(payload) = read_ec_object_stored(state, bucket, key, meta).await? else {
+        return Ok(None);
+    };
+    Ok(Some(decrypt_payload_from_storage(state, key, payload, meta, customer_key).await?))
+}
+
+pub(crate) async fn read_ec_object_stored(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    meta: Option<&S3ObjectMeta>,
+) -> Result<Option<Vec<u8>>, Response> {
     let bucket_root = bucket_path(state, bucket)?;
     // manifest 多副本读:本地优先,本地缺失则从集群其他副本取最新并 inline 回写本地。
     let mut manifest = match read_manifest_quorum(state, &bucket_root, bucket, key).await {
@@ -1237,9 +1258,7 @@ pub(crate) async fn read_ec_object(
     }
     payload.truncate(manifest.total_size as usize);
     touch_object_access_heat(state, bucket, key).await;
-    Ok(Some(
-        decrypt_payload_from_storage(state, key, payload, meta, customer_key).await?,
-    ))
+    Ok(Some(payload))
 }
 
 /// 流式纠删码读取：按 data 分片顺序逐块产出，内存恒定（不随对象大小增长）。

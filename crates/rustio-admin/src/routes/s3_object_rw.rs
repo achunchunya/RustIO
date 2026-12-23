@@ -1373,12 +1373,7 @@ pub(crate) async fn s3_root_put_object(
                 Err(response) => return response,
             }
         } else {
-            match read_archived_object_payload(
-                &state,
-                &source_bucket,
-                &source_key,
-                &source_meta.version_id,
-            )
+            match read_archived_object_payload_with_key(&state, &source_meta, source_sse_customer_key)
             .await
             {
                 Ok(Some(bytes)) => bytes,
@@ -2007,7 +2002,7 @@ pub(crate) async fn load_selected_object_for_advanced_api(
             }
         }
     } else {
-        match read_archived_object_payload_by_meta(state, &selected_meta).await? {
+        match read_archived_object_payload_with_key(state, &selected_meta, customer_key).await? {
             Some(bytes) => bytes,
             None => {
                 return Err(s3_error(

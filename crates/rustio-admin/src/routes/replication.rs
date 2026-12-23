@@ -1228,7 +1228,7 @@ pub(crate) async fn transition_noncurrent_object_version_for_lifecycle(
         return Ok(true);
     }
     let tier_config = lookup_remote_tier_config(state, tier_name).await?;
-    let payload = read_archived_object_payload_by_meta(state, &archived_meta)
+    let payload = read_archived_stored_payload_by_meta(state, &archived_meta)
         .await
         .map_err(|_| {
             "读取非当前版本内容失败 / failed to read noncurrent version payload".to_string()

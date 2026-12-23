@@ -10,6 +10,11 @@ pub(crate) async fn archive_object_version(
 ) -> Result<(), Response> {
     let mut archived_meta = meta.clone();
     archived_meta.restore = None;
+    archived_meta.archived_payload_encrypted = if archived_meta.remote_tier.is_some() {
+        meta.archived_payload_encrypted
+    } else {
+        encryption_enabled(meta)
+    };
     if !valid_version_id(&archived_meta.version_id) {
         return Err(s3_error(
             StatusCode::BAD_REQUEST,
@@ -34,53 +39,66 @@ pub(crate) async fn archive_object_version(
 
     let archived_meta_path =
         object_version_meta_path(&bucket_root, key, &archived_meta.version_id)?;
-    if !tokio::fs::try_exists(&archived_meta_path)
-        .await
-        .unwrap_or(false)
-    {
-        let bytes = serde_json::to_vec_pretty(&archived_meta).map_err(|err| {
+    let payload_path = if archived_meta.delete_marker || archived_meta.remote_tier.is_some() {
+        None
+    } else {
+        Some(object_version_payload_path(
+            &bucket_root,
+            key,
+            &archived_meta.version_id,
+        )?)
+    };
+    let metadata_exists = tokio::fs::try_exists(&archived_meta_path).await.unwrap_or(false);
+    let payload_exists = if let Some(path) = payload_path.as_ref() {
+        tokio::fs::try_exists(path).await.unwrap_or(false)
+    } else {
+        true
+    };
+    if metadata_exists && payload_exists {
+        return Ok(());
+    }
+
+    if let Some(payload_path) = payload_path {
+        // SSE-C 的旧密钥不随覆盖请求提供，归档时保留加密后的 EC 字节。
+        let payload = if archived_meta.archived_payload_encrypted {
+            read_ec_object_stored(state, bucket, key, Some(meta)).await?
+        } else {
+            read_current_object_payload(state, bucket, key, Some(meta), None).await?
+        };
+        let Some(payload) = payload else {
+            return Err(s3_error(
+                StatusCode::NOT_FOUND,
+                "NoSuchKey",
+                "The specified key does not exist",
+                key,
+            ));
+        };
+        atomic_write(&payload_path, &payload).await.map_err(|err| {
             s3_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalError",
-                &format!("Failed to serialize archived object metadata: {err}"),
+                &format!("Failed to archive object payload: {err}"),
                 key,
             )
         })?;
-        tokio::fs::write(&archived_meta_path, bytes)
-            .await
-            .map_err(|err| {
-                s3_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    &format!("Failed to persist archived object metadata: {err}"),
-                    key,
-                )
-            })?;
     }
 
-    if !archived_meta.delete_marker {
-        if archived_meta.remote_tier.is_some() {
-            return Ok(());
-        }
-        let payload_path =
-            object_version_payload_path(&bucket_root, key, &archived_meta.version_id)?;
-        if !tokio::fs::try_exists(&payload_path).await.unwrap_or(false) {
-            if let Some(payload) =
-                read_current_object_payload(state, bucket, key, Some(&archived_meta), None).await?
-            {
-                tokio::fs::write(&payload_path, payload)
-                    .await
-                    .map_err(|err| {
-                        s3_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "InternalError",
-                            &format!("Failed to archive object payload: {err}"),
-                            key,
-                        )
-                    })?;
-            }
-        }
-    }
+    let bytes = serde_json::to_vec_pretty(&archived_meta).map_err(|err| {
+        s3_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            &format!("Failed to serialize archived object metadata: {err}"),
+            key,
+        )
+    })?;
+    atomic_write(&archived_meta_path, &bytes).await.map_err(|err| {
+        s3_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            &format!("Failed to persist archived object metadata: {err}"),
+            key,
+        )
+    })?;
 
     Ok(())
 }
@@ -133,6 +151,31 @@ pub(crate) async fn read_archived_object_payload(
 }
 
 pub(crate) async fn read_archived_object_payload_by_meta(
+    state: &AppState,
+    meta: &S3ObjectMeta,
+) -> Result<Option<Vec<u8>>, Response> {
+    read_archived_object_payload_with_key(state, meta, None).await
+}
+
+pub(crate) async fn read_archived_object_payload_with_key(
+    state: &AppState,
+    meta: &S3ObjectMeta,
+    customer_key: Option<&[u8; 32]>,
+) -> Result<Option<Vec<u8>>, Response> {
+    let Some(payload) = read_archived_stored_payload_by_meta(state, meta).await? else {
+        return Ok(None);
+    };
+    if meta.archived_payload_encrypted {
+        Ok(Some(
+            decrypt_payload_from_storage(state, &meta.key, payload, Some(meta), customer_key)
+                .await?,
+        ))
+    } else {
+        Ok(Some(payload))
+    }
+}
+
+pub(crate) async fn read_archived_stored_payload_by_meta(
     state: &AppState,
     meta: &S3ObjectMeta,
 ) -> Result<Option<Vec<u8>>, Response> {
@@ -462,6 +505,7 @@ pub(crate) async fn list_object_versions(
                 tags: Vec::new(),
                 user_metadata: HashMap::new(),
                 encryption: S3ObjectEncryptionMeta::default(),
+                archived_payload_encrypted: false,
                 content_type: None,
                 cache_control: None,
                 content_disposition: None,
@@ -496,7 +540,7 @@ pub(crate) async fn promote_latest_archived_version(
         let current_path = object_payload_path(&bucket_root, key)?;
         let _ = tokio::fs::remove_file(current_path).await;
     } else if next.remote_tier.is_none() {
-        let payload = read_archived_object_payload_by_meta(state, &next).await?;
+        let payload = read_archived_stored_payload_by_meta(state, &next).await?;
         let payload = payload.ok_or_else(|| {
             s3_error(
                 StatusCode::NOT_FOUND,
@@ -524,7 +568,12 @@ pub(crate) async fn promote_latest_archived_version(
                 key,
             )
         })?;
-        write_ec_object(state, bucket, key, &payload, &mut next, None).await?;
+        if next.archived_payload_encrypted {
+            write_ec_object_stored(state, bucket, key, &payload).await?;
+        } else {
+            write_ec_object(state, bucket, key, &payload, &mut next, None).await?;
+        }
+        next.archived_payload_encrypted = false;
     } else {
         let target = object_payload_path(&bucket_root, key)?;
         let _ = tokio::fs::remove_file(target).await;
@@ -1049,6 +1098,7 @@ pub(crate) async fn build_object_meta_for_current_version(
         tags: Vec::new(),
         user_metadata: HashMap::new(),
         encryption: S3ObjectEncryptionMeta::default(),
+        archived_payload_encrypted: false,
         content_type: system_meta.content_type,
         cache_control: system_meta.cache_control,
         content_disposition: system_meta.content_disposition,
